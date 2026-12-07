@@ -632,7 +632,8 @@ const STATUS = {
     warmer: () => ['Warmer than usual', ''],
     cooler: () => ['Cooler than usual', ''],
     normal: () => ['Near normal', ''],
-    noclim: () => ['No normal yet · record shorter than 8 years', ''],
+    noclim: s => (s.clim_years ? ['No normal for this time of year · not enough historical data', '']
+                               : ['No normal yet · record shorter than 8 years', '']),
     suspect: () => ['No status · readings in question', ''],
     stale: () => [`No data in the past ${latest.stale_days} days`, ''],
 };

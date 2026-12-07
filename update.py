@@ -23,7 +23,8 @@
    MHW_MIN_DAYS days in a row up to today (a suspected cold spell for below
    the 10th), counting only days at least MHW_MIN_ANOM_C from normal, otherwise warmer / cooler than usual when the 24 h anomaly is
    beyond ±NEAR_NORMAL_C, else near normal. Buoys whose record is too short
-   for a climatology (see build_climatology.py) get status 'noclim', and
+   for a climatology (see build_climatology.py), or that have no climatology
+   for today's day of year, get status 'noclim', and
    buoys whose latest reading is more than STALE_DAYS old get 'stale', and stations
    listed in SUSPECT (readings in question) get 'suspect'.
 3. Once a day, add an entry to the daily marine heatwave summary feed
@@ -252,7 +253,9 @@ def main():
         if info['type'] == 'shore':
             entry['operator'] = info['operator']
         recent_raw = raw[raw.index >= since]
-        if len(recent_raw) and not has_clim:
+        # a station with a normal range can still lack one for some days of the year (too few readings then)
+        no_clim_today = len(recent_raw) and (not has_clim or pd.isna(cs.loc[recent_raw.index[-1].dayofyear, 'mean_c']))
+        if no_clim_today:
             entry.update({'last_time_ms': int(recent_raw.index[-1].timestamp() * 1000),
                           'last_c': round(float(recent_raw.iloc[-1]), 2), 'status': 'noclim'})
         elif len(recent_raw):
