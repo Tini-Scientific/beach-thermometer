@@ -37,6 +37,7 @@ import json
 import math
 import os
 import sys
+import time
 
 import pandas as pd
 
@@ -53,6 +54,8 @@ NEAR_NORMAL_C = 0.25
 # matter would otherwise count. Not part of Hobday et al.'s definition; see the methods page.
 MHW_MIN_ANOM_C = 1.0
 STALE_HOURS = 6
+FETCH_TRIES = 3         # a failed request to a data server is tried again after 5, then 10 s
+MAX_SERVER_FAILURES = 2 # after this many stations in a row fail, a server is taken as down for the rest of the run
 STALE_DAYS = 14
 YEAR_DAYS = 365         # the cards' Year view: daily means (data/daily/)
 TIMELINE_DAYS = 29      # the map's time slider: the past 29 complete UTC days, then now
@@ -208,6 +211,41 @@ def coops_temperature(coops, now, days):
     return s[~s.index.duplicated()] if len(s) else read_stdmet('')
 
 
+def fetch(sid, info, now):
+    """A station's readings (°C) for the past RECENT_DAYS from its network's server; empty when it has none.
+    Raises an exception when the server can't be reached or its reply can't be read."""
+    if info['type'] in ('ioos', 'shore'):
+        return ioos.recent(sid, RECENT_DAYS, info['erddap_var'])
+    if info['type'] == 'tide':
+        return coops_temperature(info['coops'], now, RECENT_DAYS)
+    r = http.get(f'{NDBC_URL}/data/realtime2/{sid}.txt', timeout=60)
+    if r.status_code == 404:  # no file: the buoy hasn't reported in the past 45 days
+        return read_stdmet('')
+    r.raise_for_status()
+    return read_stdmet(r.text)
+
+
+def fetch_or_none(sid, info, now, failures):
+    """fetch(), tried FETCH_TRIES times, or None when it keeps failing, so one server's trouble doesn't stop
+    the whole update. `failures` counts each server's failed stations in a row, across calls."""
+    server = ioos.server(sid) if info['type'] in ('ioos', 'shore') else 'CO-OPS' if info['type'] == 'tide' else NDBC_URL
+    if failures.get(server, 0) >= MAX_SERVER_FAILURES:
+        print(f'{sid}: skipped, {server} is not responding')
+        return None
+    for attempt in range(FETCH_TRIES):
+        if attempt:
+            time.sleep(5 * attempt)
+        try:
+            raw = fetch(sid, info, now)
+            failures[server] = 0
+            return raw
+        except Exception as e:  # a timeout, an HTTP error, or a reply that isn't the expected data
+            why = repr(e)
+    failures[server] = failures.get(server, 0) + 1
+    print(f'{sid}: {server} failed {FETCH_TRIES} times: {why[:300]}')
+    return None
+
+
 def main():
     now = pd.Timestamp.now(tz='UTC')
     since = now - pd.Timedelta(days=RECENT_DAYS)
@@ -220,15 +258,12 @@ def main():
     entries = []
     timeline_days = [now.floor('D') - pd.Timedelta(days=k) for k in range(TIMELINE_DAYS, 0, -1)]
     timeline = {}
+    failures = {}
     for sid, info in stations.iterrows():
-        if info['type'] in ('ioos', 'shore'):
-            raw = ioos.recent(sid, RECENT_DAYS, info['erddap_var'])
-        elif info['type'] == 'tide':
-            raw = coops_temperature(info['coops'], now, RECENT_DAYS)
-        else:
-            r = http.get(f'{NDBC_URL}/data/realtime2/{sid}.txt', timeout=60)
-            raw = read_stdmet(r.text) if r.status_code == 200 else read_stdmet('')
-        if len(raw):
+        raw = fetch_or_none(sid, info, now, failures)
+        if raw is None:  # server trouble: go on with the readings already in the archive (hourly means)
+            raw = read_archive(sid, since)
+        elif len(raw):
             merge_into_archive(sid, raw.resample('h').mean().dropna(), replace=info['type'] == 'tide')
         hourly = read_archive(sid, since)
         # the Year view's daily means: the complete days in the hourly window replace what the file held for them

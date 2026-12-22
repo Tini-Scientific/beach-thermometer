@@ -34,7 +34,12 @@ SPIKE_C = 2.0
 SPIKE_WINDOW = '6h'
 
 
-def _query(dataset, constraints, extra='', var='sea_water_temperature'):
+def server(dataset):
+    """The ERDDAP server a dataset is read from."""
+    return UW_ERDDAP if dataset in UW_PROFILERS else NANOOS_ERDDAP if dataset in NANOOS_DATASETS else ERDDAP
+
+
+def _query(dataset, constraints, extra='', var='sea_water_temperature', timeout=300):
     """CSV rows from ERDDAP tabledap, or an empty frame when there are none (ERDDAP answers 404).
     `var` is the dataset's water-temperature variable (e.g. sea_water_temperature_ctd at
     Stearns Wharf); it's returned as the column sea_water_temperature."""
@@ -48,24 +53,26 @@ def _query(dataset, constraints, extra='', var='sea_water_temperature'):
                f'&z>={-SURFACE_MAX_DEPTH_M}&z<=0'
                f'&{var}>={VALID_C[0]}&{var}<={VALID_C[1]}'
                f'&{var}_qc_agg!=4{constraints}{extra}')
-    r = http.get(quote(url, safe=':/?&=,!<>'), timeout=300)
+    r = http.get(quote(url, safe=':/?&=,!<>'), timeout=timeout)
     if r.status_code == 404:
         return pd.DataFrame(columns=['time', 'z', 'sea_water_temperature'])
     r.raise_for_status()
     df = pd.read_csv(io.StringIO(r.text), skiprows=[1]).rename(columns={var: 'sea_water_temperature'})
+    if 'sea_water_temperature' not in df:  # e.g. an error page sent as if it were data
+        raise ValueError(f'unexpected reply from {url.split("/tabledap")[0]}: {r.text[:100]!r}')
     if 'depth' in df:
         df = df.assign(z=-df.pop('depth'))  # as z: height, negative below the surface
     return df
 
 
-def _profiles(dataset, start):
+def _profiles(dataset, start, timeout=600):
     """The top SURFACE_MAX_DEPTH_M of a UW profiling buoy's casts since `start` (an ERDDAP time, e.g.
     2026-10-01T00:00:00Z; None for the whole record), as rows of time, z and sea_water_temperature."""
     casts = f'[({start}):1:(last)]' if start else '[0:1:last]'
     dims = f'{casts}[(0):1:({SURFACE_MAX_DEPTH_M})]'
     url = (f'{UW_ERDDAP}/griddap/{dataset}.csv?sea_water_temperature{dims},'
            f'sea_water_temperature_qc_aggregate{dims}')
-    r = http.get(quote(url, safe=':/?&=,()'), timeout=600)
+    r = http.get(quote(url, safe=':/?&=,()'), timeout=timeout)
     if r.status_code == 404:  # nothing since `start`
         return pd.DataFrame(columns=['time', 'z', 'sea_water_temperature'])
     r.raise_for_status()
@@ -98,8 +105,8 @@ def recent(dataset, days, var='sea_water_temperature'):
     """The past `days` of surface water temperature, despiked."""
     if dataset in UW_PROFILERS:
         start = (pd.Timestamp.now(tz='UTC') - pd.Timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
-        return despike(surface_series(_profiles(dataset, start)))
-    return despike(surface_series(_query(dataset, f'&time>=now-{days}days', var=var)))
+        return despike(surface_series(_profiles(dataset, start, timeout=60)))
+    return despike(surface_series(_query(dataset, f'&time>=now-{days}days', var=var, timeout=60)))
 
 
 def daily_history(dataset, var='sea_water_temperature'):
